@@ -13,6 +13,7 @@ from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Lock
+from urllib.parse import urlsplit
 from uuid import uuid4
 
 import gspread
@@ -58,7 +59,13 @@ SHEETS_ERRORS = (gspread.exceptions.GSpreadException, GoogleAuthError, RequestEx
 LOG = logging.getLogger(__name__)
 
 
+class SheetsConfigError(ValueError):
+    pass
+
+
 def sheets_error_label(error):
+    if isinstance(error, SheetsConfigError):
+        return str(error)
     if isinstance(error, gspread.exceptions.WorksheetNotFound):
         return "aba Respostas ausente"
     if isinstance(error, (gspread.exceptions.SpreadsheetNotFound, PermissionError)):
@@ -88,19 +95,61 @@ def sheets_enabled():
     return backend == "google_sheets"
 
 
+def required_secret(section, name, key):
+    try:
+        value = section[key]
+    except (KeyError, TypeError):
+        value = None
+    if not isinstance(value, str) or not value.strip():
+        raise SheetsConfigError(f"campo ausente ou vazio: [{name}] {key}")
+    return value.strip()
+
+
+def spreadsheet_id(config, key):
+    value = required_secret(config, "google_sheets", key)
+    if value.startswith(("https://", "http://")):
+        url = urlsplit(value)
+        match = re.fullmatch(r"/spreadsheets/d/([A-Za-z0-9_-]+)(?:/.*)?", url.path)
+        value = match.group(1) if url.netloc == "docs.google.com" and match else ""
+    if not re.fullmatch(r"[A-Za-z0-9_-]{20,}", value):
+        raise SheetsConfigError(f"{key}: use o ID do arquivo ou o link do Google Sheets")
+    return value
+
+
 def sheet_targets():
     try:
         config = st.secrets["google_sheets"]
-        primary = config["primary_id"].strip()
-        recovery = config["recovery_id"].strip()
-        credentials = dict(st.secrets["google_service_account"])
-    except (KeyError, AttributeError) as error:
-        raise ValueError("Configuração das planilhas incompleta.") from error
-    if not all(re.fullmatch(r"[A-Za-z0-9_-]+", item) for item in (primary, recovery)) or primary == recovery:
-        raise ValueError("Configure dois IDs de planilha distintos.")
-    client = gspread.service_account_from_dict(
-        credentials, scopes=["https://www.googleapis.com/auth/spreadsheets"],
-    )
+    except KeyError as error:
+        raise SheetsConfigError("seção [google_sheets] ausente nos Secrets") from error
+    primary = spreadsheet_id(config, "primary_id")
+    recovery = spreadsheet_id(config, "recovery_id")
+    if primary == recovery:
+        raise SheetsConfigError("primary_id e recovery_id apontam para o mesmo arquivo")
+    try:
+        service = st.secrets["google_service_account"]
+    except KeyError as error:
+        raise SheetsConfigError("seção [google_service_account] ausente nos Secrets") from error
+    credentials = {
+        key: required_secret(service, "google_service_account", key)
+        for key in ("type", "project_id", "private_key_id", "private_key", "client_email", "token_uri")
+    }
+    if credentials["type"] != "service_account":
+        raise SheetsConfigError("type deve ser service_account")
+    if not credentials["client_email"].endswith(".gserviceaccount.com"):
+        raise SheetsConfigError("client_email deve ser o e-mail da conta de serviço")
+    if credentials["token_uri"] != "https://oauth2.googleapis.com/token":
+        raise SheetsConfigError("token_uri deve ser https://oauth2.googleapis.com/token")
+    key = credentials["private_key"].replace("\\n", "\n").strip()
+    if not (key.startswith("-----BEGIN PRIVATE KEY-----\n")
+            and key.endswith("\n-----END PRIVATE KEY-----")):
+        raise SheetsConfigError("private_key incompleta ou com quebras de linha inválidas")
+    credentials["private_key"] = key + "\n"
+    try:
+        client = gspread.service_account_from_dict(
+            credentials, scopes=["https://www.googleapis.com/auth/spreadsheets"],
+        )
+    except (ValueError, GoogleAuthError) as error:
+        raise SheetsConfigError("private_key não pôde ser lida; copie o valor inteiro do JSON original") from error
     client.set_timeout((5, 15))
     return client, primary, recovery
 
