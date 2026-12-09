@@ -1,6 +1,7 @@
 import csv
 import hashlib
 import json
+import logging
 import math
 import re
 import sqlite3
@@ -53,7 +54,23 @@ COMPANY_FIELDS = ("Razão social", "CNPJ", "Setor", "Responsável", "E-mail")
 
 
 EXPORT_FIELDS = ("Protocolo", "Recebido UTC", *COMPANY_FIELDS, *COLUMNS)
-SHEETS_ERRORS = (gspread.exceptions.GSpreadException, GoogleAuthError, RequestException, ValueError)
+SHEETS_ERRORS = (gspread.exceptions.GSpreadException, GoogleAuthError, RequestException, PermissionError, ValueError)
+LOG = logging.getLogger(__name__)
+
+
+def sheets_error_label(error):
+    if isinstance(error, gspread.exceptions.WorksheetNotFound):
+        return "aba Respostas ausente"
+    if isinstance(error, (gspread.exceptions.SpreadsheetNotFound, PermissionError)):
+        return "arquivo inacessível: confira o ID e o acesso de Editor"
+    if isinstance(error, GoogleAuthError):
+        return "credencial recusada: confira a chave da conta de serviço"
+    if isinstance(error, gspread.exceptions.APIError):
+        return f"API do Google respondeu HTTP {error.response.status_code}"
+    if isinstance(error, RequestException):
+        return "falha de conexão com o Google"
+    return "configuração, cabeçalho ou confirmação inválida"
+
 
 
 @st.cache_resource
@@ -93,6 +110,9 @@ def append_submission(client, spreadsheet_id, receipt, values):
     first_column = sheet.col_values(1)
     header = sheet.row_values(1)
     if not header:
+        missing_columns = len(EXPORT_FIELDS) - sheet.col_count
+        if missing_columns > 0:
+            sheet.add_cols(missing_columns)
         sheet.update([list(EXPORT_FIELDS)], "A1", raw=True)
     elif header != list(EXPORT_FIELDS):
         raise ValueError("Cabeçalho da aba Respostas incompatível.")
@@ -119,7 +139,8 @@ def save_to_sheets(receipt, company, rows):
         for name, spreadsheet_id in (("recovery", recovery), ("primary", primary)):
             try:
                 append_submission(client, spreadsheet_id, receipt, values)
-            except SHEETS_ERRORS:
+            except SHEETS_ERRORS as error:
+                LOG.warning("Google Sheets (%s): %s", name, sheets_error_label(error))
                 continue
             saved.append(name)
     return tuple(saved)
@@ -484,8 +505,10 @@ def main():
             else:
                 save_submission(digest, company, cleaned)
                 saved = ("local",)
-        except (sqlite3.Error, *SHEETS_ERRORS):
-            pass
+        except SHEETS_ERRORS as error:
+            LOG.warning("Google Sheets (configuração): %s", sheets_error_label(error))
+        except sqlite3.Error:
+            LOG.warning("SQLite: falha na gravação do envio.")
         outcomes[digest] = saved
         if not saved:
             st.error("Não foi possível confirmar a gravação. Mantenha esta página aberta e tente novamente.")
