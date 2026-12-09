@@ -7,8 +7,10 @@ import sqlite3
 import sys
 from contextlib import closing
 from datetime import date, datetime, timezone
+from hmac import compare_digest
 from io import BytesIO
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from uuid import uuid4
 
 import pandas as pd
@@ -269,8 +271,48 @@ def manual_row(item_id, number, previous_rows):
         return row
 
 
+def show_test_export():
+    try:
+        password = st.secrets.get("TEST_EXPORT_PASSWORD", "")
+    except FileNotFoundError:
+        return
+
+    if not isinstance(password, str) or not password:
+        return
+
+    with st.sidebar.expander("Resultados do formulário"):
+        with st.form("test_export_form"):
+            entered = st.text_input("Senha", type="password")
+            st.form_submit_button("Liberar download")
+        if not entered:
+            return
+        if not compare_digest(entered.encode("utf-8"), password.encode("utf-8")):
+            st.error("Senha incorreta.")
+            return
+        if not DATABASE.is_file():
+            st.info("Nenhum banco de respostas foi encontrado nesta instância.")
+            return
+
+        try:
+            with TemporaryDirectory() as directory:
+                path = Path(directory) / "respostas_atlas.csv"
+                export_csv(path)
+                data = path.read_bytes()
+        except (OSError, sqlite3.Error, SystemExit):
+            st.error("Não foi possível exportar as respostas desta instância.")
+            return
+
+        st.download_button(
+            "Baixar todas as respostas",
+            data=data,
+            file_name="respostas_atlas_online.csv",
+            mime="text/csv",
+        )
+
+
 def main():
     st.set_page_config(page_title="Cadastro de resíduos | Atlas SC", page_icon="🌿")
+    show_test_export()
     st.title("Cadastro de resíduos industriais")
     st.caption("Atlas de Bioenergia de Santa Catarina · Protótipo de coleta")
     st.info("Use dados fictícios neste protótipo. No teste local, os envios são gravados no computador que roda o aplicativo.")
