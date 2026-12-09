@@ -11,9 +11,13 @@ from hmac import compare_digest
 from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Lock
 from uuid import uuid4
 
+import gspread
 import pandas as pd
+from google.auth.exceptions import GoogleAuthError
+from requests.exceptions import RequestException
 import streamlit as st
 import streamlit.components.v1 as components
 
@@ -46,6 +50,101 @@ COLUMNS = (
     "Custo de geração", "Unidade do custo de geração", "Custo de gestão", "Unidade do custo de gestão",
 )
 COMPANY_FIELDS = ("Razão social", "CNPJ", "Setor", "Responsável", "E-mail")
+
+
+EXPORT_FIELDS = ("Protocolo", "Recebido UTC", *COMPANY_FIELDS, *COLUMNS)
+SHEETS_ERRORS = (gspread.exceptions.GSpreadException, GoogleAuthError, RequestException, ValueError)
+
+
+@st.cache_resource
+def sheets_lock():
+    return Lock()
+
+
+def sheets_enabled():
+    try:
+        backend = st.secrets.get("STORAGE_BACKEND", "sqlite")
+    except FileNotFoundError:
+        return False
+    if backend not in ("sqlite", "google_sheets"):
+        raise ValueError("Destino de armazenamento inválido.")
+    return backend == "google_sheets"
+
+
+def sheet_targets():
+    try:
+        config = st.secrets["google_sheets"]
+        primary = config["primary_id"].strip()
+        recovery = config["recovery_id"].strip()
+        credentials = dict(st.secrets["google_service_account"])
+    except (KeyError, AttributeError) as error:
+        raise ValueError("Configuração das planilhas incompleta.") from error
+    if not all(re.fullmatch(r"[A-Za-z0-9_-]+", item) for item in (primary, recovery)) or primary == recovery:
+        raise ValueError("Configure dois IDs de planilha distintos.")
+    client = gspread.service_account_from_dict(
+        credentials, scopes=["https://www.googleapis.com/auth/spreadsheets"],
+    )
+    client.set_timeout((5, 15))
+    return client, primary, recovery
+
+
+def append_submission(client, spreadsheet_id, receipt, values):
+    sheet = client.open_by_key(spreadsheet_id).worksheet("Respostas")
+    first_column = sheet.col_values(1)
+    header = sheet.row_values(1)
+    if not header:
+        sheet.update([list(EXPORT_FIELDS)], "A1", raw=True)
+    elif header != list(EXPORT_FIELDS):
+        raise ValueError("Cabeçalho da aba Respostas incompatível.")
+
+    existing_count = first_column[1:].count(receipt)
+    if existing_count == len(values):
+        return
+    if existing_count:
+        raise ValueError("Protocolo existente com contagem diferente.")
+    result = sheet.append_rows(values, value_input_option="RAW", insert_data_option="INSERT_ROWS", table_range="A1")
+    if result.get("updates", {}).get("updatedRows") != len(values):
+        raise ValueError("O Google não confirmou todas as linhas.")
+
+
+def save_to_sheets(receipt, company, rows):
+    received = datetime.now(timezone.utc).isoformat()
+    values = [
+        ["" if record.get(field) is None else record[field] for field in EXPORT_FIELDS]
+        for record in ({"Protocolo": receipt, "Recebido UTC": received, **company, **row} for row in rows)
+    ]
+    client, primary, recovery = sheet_targets()
+    saved = []
+    with sheets_lock():
+        for name, spreadsheet_id in (("recovery", recovery), ("primary", primary)):
+            try:
+                append_submission(client, spreadsheet_id, receipt, values)
+            except SHEETS_ERRORS:
+                continue
+            saved.append(name)
+    return tuple(saved)
+
+
+def online_records():
+    client, primary, recovery = sheet_targets()
+    sources = []
+    for spreadsheet_id in (primary, recovery):
+        sheet = client.open_by_key(spreadsheet_id).worksheet("Respostas")
+        matrix = sheet.get_all_values(value_render_option="UNFORMATTED_VALUE")
+        by_receipt = {}
+        if matrix:
+            if matrix[0] != list(EXPORT_FIELDS):
+                raise ValueError("Cabeçalho da aba Respostas incompatível.")
+            for values in matrix[1:]:
+                if values and values[0]:
+                    by_receipt.setdefault(values[0], []).append(dict(zip(EXPORT_FIELDS, values)))
+        sources.append(by_receipt)
+    records = {}
+    for source in sources:
+        for receipt, rows in source.items():
+            if len(rows) > len(records.get(receipt, [])):
+                records[receipt] = rows
+    return [row for rows in records.values() for row in rows]
 
 
 def text_value(value):
@@ -192,22 +291,30 @@ def save_submission(receipt, company, rows):
         )
 
 
-def export_csv(output):
+def local_records():
     if not DATABASE.is_file():
-        raise SystemExit("Ainda não há envios gravados.")
-    with closing(sqlite3.connect(DATABASE)) as connection, open(output, "w", encoding="utf-8-sig", newline="") as file:
-        writer = csv.DictWriter(file, fieldnames=("Protocolo", "Recebido UTC", *COMPANY_FIELDS, *COLUMNS), delimiter=";")
-        writer.writeheader()
+        return []
+    with closing(sqlite3.connect(DATABASE)) as connection:
         for receipt, received, company, rows in connection.execute(
             "SELECT protocolo, recebido_utc, empresa, residuos FROM envios ORDER BY recebido_utc"
         ):
             for row in json.loads(rows):
-                record = {"Protocolo": receipt, "Recebido UTC": received, **json.loads(company), **row}
-                # Evita que texto digitado pelo respondente vire fórmula no Excel.
-                writer.writerow({
-                    key: "'" + value if isinstance(value, str) and value.lstrip().startswith(("=", "+", "-", "@")) else value
-                    for key, value in record.items()
-                })
+                yield {"Protocolo": receipt, "Recebido UTC": received, **json.loads(company), **row}
+
+
+def export_csv(output):
+    records = online_records() if sheets_enabled() else list(local_records())
+    if not records:
+        raise SystemExit("Ainda não há envios gravados.")
+    with open(output, "w", encoding="utf-8-sig", newline="") as file:
+        writer = csv.DictWriter(file, fieldnames=EXPORT_FIELDS, delimiter=";")
+        writer.writeheader()
+        for record in records:
+            # Impede que texto digitado seja interpretado como fórmula no Excel.
+            writer.writerow({
+                key: "'" + value if isinstance(value, str) and value.lstrip().startswith(("=", "+", "-", "@")) else value
+                for key, value in record.items()
+            })
 
 
 def manual_row(item_id, number, previous_rows):
@@ -289,16 +396,15 @@ def show_test_export():
         if not compare_digest(entered.encode("utf-8"), password.encode("utf-8")):
             st.error("Senha incorreta.")
             return
-        if not DATABASE.is_file():
-            st.info("Nenhum banco de respostas foi encontrado nesta instância.")
-            return
-
         try:
             with TemporaryDirectory() as directory:
                 path = Path(directory) / "respostas_atlas.csv"
                 export_csv(path)
                 data = path.read_bytes()
-        except (OSError, sqlite3.Error, SystemExit):
+        except SystemExit:
+            st.info("Ainda não há respostas no destino configurado.")
+            return
+        except (OSError, sqlite3.Error, *SHEETS_ERRORS):
             st.error("Não foi possível exportar as respostas desta instância.")
             return
 
@@ -315,7 +421,7 @@ def main():
     show_test_export()
     st.title("Cadastro de resíduos industriais")
     st.caption("Atlas de Bioenergia de Santa Catarina · Protótipo de coleta")
-    st.info("Use dados fictícios neste protótipo. No teste local, os envios são gravados no computador que roda o aplicativo.")
+    st.info("Use dados fictícios neste protótipo.")
     if "residue_ids" not in st.session_state:
         st.session_state.residue_ids = [uuid4().hex]
         st.session_state.submission_seed = uuid4().hex
@@ -366,17 +472,30 @@ def main():
     st.dataframe(pd.DataFrame(cleaned, columns=COLUMNS), hide_index=True)
     for warning in warnings:
         st.warning(warning)
-    previous = st.session_state.get("last_receipt")
-    if previous == digest:
-        st.success(f"Envio recebido. Protocolo {digest}.")
-    elif st.button("Confirmar envio"):
+    outcomes = st.session_state.setdefault("submission_outcomes", {})
+    saved = outcomes.get(digest, ())
+    complete = saved in (("local",), ("recovery", "primary"))
+    label = "Repetir gravação da cópia pendente" if saved else "Confirmar envio"
+    if not complete and st.button(label):
         try:
-            save_submission(digest, company, cleaned)
-        except sqlite3.Error:
-            st.error("O envio não foi gravado. Tente novamente.")
-        else:
-            st.session_state.last_receipt = digest
-            st.success(f"Envio recebido. Protocolo {digest}.")
+            if sheets_enabled():
+                confirmed = save_to_sheets(digest, company, cleaned)
+                saved = tuple(name for name in ("recovery", "primary") if name in (*saved, *confirmed))
+            else:
+                save_submission(digest, company, cleaned)
+                saved = ("local",)
+        except (sqlite3.Error, *SHEETS_ERRORS):
+            pass
+        outcomes[digest] = saved
+        if not saved:
+            st.error("Não foi possível confirmar a gravação. Mantenha esta página aberta e tente novamente.")
+
+    if "primary" in saved or "local" in saved:
+        st.success(f"Envio recebido. Protocolo {digest}.")
+        if saved == ("primary",):
+            st.warning("O envio está na planilha principal. A cópia de recuperação ainda está pendente.")
+    elif "recovery" in saved:
+        st.warning(f"Envio registrado na planilha de recuperação. Protocolo {digest}. A planilha principal ainda está pendente.")
 
 
 if __name__ == "__main__":
