@@ -1,3 +1,4 @@
+import base64
 import csv
 import hashlib
 import json
@@ -6,6 +7,7 @@ import math
 import re
 import sqlite3
 import sys
+import unicodedata
 from contextlib import closing
 from datetime import date, datetime, timezone
 from hmac import compare_digest
@@ -18,6 +20,8 @@ from uuid import uuid4
 
 import gspread
 import pandas as pd
+import requests
+from openpyxl import Workbook
 from google.auth.exceptions import GoogleAuthError
 from requests.exceptions import RequestException
 import streamlit as st
@@ -31,30 +35,371 @@ UNITS = ("t", "kg", "m³", "L")
 SEASONS = ("Regular ao longo do ano", "Varia ao longo do ano", "Não sabe informar")
 FREQUENCIES = ("Contínua", "Diária", "Semanal", "Quinzenal", "Mensal", "Bimestral",
                "Trimestral", "Anual", "Por lote/campanha", "Irregular", "Não sabe informar")
-TREATMENTS = ("Sem tratamento", "Tratamento interno", "Tratamento externo",
-              "Interno e externo", "Não sabe informar")
+TREATMENTS = ("Reutilizado internamente", "Tratado externamente",
+              "Nenhum tipo de tratamento", "Não sabe informar")
+STORAGE_FORMS = ("Sem armazenamento", "A granel em área aberta", "A granel em área coberta",
+                 "Caçamba ou contêiner", "Big bag ou sacaria", "Tambor, bombona ou IBC",
+                 "Tanque ou reservatório", "Silo", "Câmara fria", "Outra forma", "Não sabe informar")
+LEVEL_WEIGHTS = {
+    "Muito menor que o típico": 0.25,
+    "Menor que o típico": 0.5,
+    "Típico": 1.0,
+    "Maior que o típico": 1.5,
+    "Muito maior que o típico": 2.0,
+}
+RESIDUE = "Identificação/nome do resíduo"
+MUNICIPALITY = "Município onde é gerado o resíduo"
+TREATMENT = "O que é feito com esse resíduo?"
+DESTINATION = "Destinação principal do resíduo"
+STORAGE = "Forma de armazenamento"
+STORAGE_TIME = "Tempo de armazenamento (dias)"
+INTEREST = "Tem interesse em encontrar uma alternativa para a valorização desse resíduo?"
+TRADE_NAME = "Nome fantasia"
+SECTOR = "Setor de atuação da empresa"
+MONTHLY_SOURCE = "Origem dos valores mensais"
+MONTHLY_PROFILE = "Perfil mensal informado"
+MONTHLY_METHODS = ("Selecionar meses e níveis", "Informar quantidades mensais")
+# Fonte: API de Localidades do IBGE, UF 42.
+MUNICIPALITIES = """Abdon Batista
+Abelardo Luz
+Agrolândia
+Agronômica
+Alfredo Wagner
+Alto Bela Vista
+Anchieta
+Angelina
+Anita Garibaldi
+Anitápolis
+Antônio Carlos
+Apiúna
+Arabutã
+Araquari
+Araranguá
+Armazém
+Arroio Trinta
+Arvoredo
+Ascurra
+Atalanta
+Aurora
+Balneário Arroio do Silva
+Balneário Barra do Sul
+Balneário Camboriú
+Balneário Gaivota
+Balneário Piçarras
+Balneário Rincão
+Bandeirante
+Barra Bonita
+Barra Velha
+Bela Vista do Toldo
+Belmonte
+Benedito Novo
+Biguaçu
+Blumenau
+Bocaina do Sul
+Bom Jardim da Serra
+Bom Jesus
+Bom Jesus do Oeste
+Bom Retiro
+Bombinhas
+Botuverá
+Braço do Norte
+Braço do Trombudo
+Brunópolis
+Brusque
+Caibi
+Calmon
+Camboriú
+Campo Alegre
+Campo Belo do Sul
+Campo Erê
+Campos Novos
+Canelinha
+Canoinhas
+Capinzal
+Capivari de Baixo
+Capão Alto
+Catanduvas
+Caxambu do Sul
+Caçador
+Celso Ramos
+Cerro Negro
+Chapadão do Lageado
+Chapecó
+Cocal do Sul
+Concórdia
+Cordilheira Alta
+Coronel Freitas
+Coronel Martins
+Correia Pinto
+Corupá
+Criciúma
+Cunha Porã
+Cunhataí
+Curitibanos
+Descanso
+Dionísio Cerqueira
+Dona Emma
+Doutor Pedrinho
+Entre Rios
+Ermo
+Erval Velho
+Faxinal dos Guedes
+Flor do Sertão
+Florianópolis
+Formosa do Sul
+Forquilhinha
+Fraiburgo
+Frei Rogério
+Galvão
+Garopaba
+Garuva
+Gaspar
+Governador Celso Ramos
+Gravatal
+Grão-Pará
+Guabiruba
+Guaraciaba
+Guaramirim
+Guarujá do Sul
+Guatambú
+Herval d'Oeste
+Ibiam
+Ibicaré
+Ibirama
+Ilhota
+Imaruí
+Imbituba
+Imbuia
+Indaial
+Iomerê
+Ipira
+Iporã do Oeste
+Ipuaçu
+Ipumirim
+Iraceminha
+Irani
+Irati
+Irineópolis
+Itaiópolis
+Itajaí
+Itapema
+Itapiranga
+Itapoá
+Ituporanga
+Itá
+Içara
+Jaborá
+Jacinto Machado
+Jaguaruna
+Jaraguá do Sul
+Jardinópolis
+Joaçaba
+Joinville
+José Boiteux
+Jupiá
+Lacerdópolis
+Lages
+Laguna
+Lajeado Grande
+Laurentino
+Lauro Müller
+Lebon Régis
+Leoberto Leal
+Lindóia do Sul
+Lontras
+Luiz Alves
+Luzerna
+Macieira
+Mafra
+Major Gercino
+Major Vieira
+Maracajá
+Maravilha
+Marema
+Massaranduba
+Matos Costa
+Meleiro
+Mirim Doce
+Modelo
+Mondaí
+Monte Carlo
+Monte Castelo
+Morro Grande
+Morro da Fumaça
+Navegantes
+Nova Erechim
+Nova Itaberaba
+Nova Trento
+Nova Veneza
+Novo Horizonte
+Orleans
+Otacílio Costa
+Ouro
+Ouro Verde
+Paial
+Painel
+Palhoça
+Palma Sola
+Palmeira
+Palmitos
+Papanduva
+Paraíso
+Passo de Torres
+Passos Maia
+Paulo Lopes
+Pedras Grandes
+Penha
+Peritiba
+Pescaria Brava
+Petrolândia
+Pinhalzinho
+Pinheiro Preto
+Piratuba
+Planalto Alegre
+Pomerode
+Ponte Alta
+Ponte Alta do Norte
+Ponte Serrada
+Porto Belo
+Porto União
+Pouso Redondo
+Praia Grande
+Presidente Castello Branco
+Presidente Getúlio
+Presidente Nereu
+Princesa
+Quilombo
+Rancho Queimado
+Rio Fortuna
+Rio Negrinho
+Rio Rufino
+Rio das Antas
+Rio do Campo
+Rio do Oeste
+Rio do Sul
+Rio dos Cedros
+Riqueza
+Rodeio
+Romelândia
+Salete
+Saltinho
+Salto Veloso
+Sangão
+Santa Cecília
+Santa Helena
+Santa Rosa de Lima
+Santa Rosa do Sul
+Santa Terezinha
+Santa Terezinha do Progresso
+Santiago do Sul
+Santo Amaro da Imperatriz
+Saudades
+Schroeder
+Seara
+Serra Alta
+Siderópolis
+Sombrio
+Sul Brasil
+São Bento do Sul
+São Bernardino
+São Bonifácio
+São Carlos
+São Cristóvão do Sul
+São Domingos
+São Francisco do Sul
+São Joaquim
+São José
+São José do Cedro
+São José do Cerrito
+São João Batista
+São João do Itaperiú
+São João do Oeste
+São João do Sul
+São Lourenço do Oeste
+São Ludgero
+São Martinho
+São Miguel da Boa Vista
+São Miguel do Oeste
+São Pedro de Alcântara
+Taió
+Tangará
+Tigrinhos
+Tijucas
+Timbé do Sul
+Timbó
+Timbó Grande
+Treviso
+Treze Tílias
+Treze de Maio
+Trombudo Central
+Três Barras
+Tubarão
+Tunápolis
+Turvo
+União do Oeste
+Urubici
+Urupema
+Urussanga
+Vargem
+Vargem Bonita
+Vargeão
+Vidal Ramos
+Videira
+Vitor Meireles
+Witmarsum
+Xanxerê
+Xavantina
+Xaxim
+Zortéa
+Água Doce
+Águas Frias
+Águas Mornas
+Águas de Chapecó""".splitlines()
+
 DESTINATIONS = ("Uso interno", "Venda", "Doação", "Reciclagem", "Compostagem",
                 "Biodigestão", "Coprocessamento", "Aterro", "Incineração",
                 "Armazenamento sem destinação definida", "Outra", "Não sabe informar")
 COST_UNITS = ("R$/ano", "R$/t", "R$/kg", "R$/m³", "R$/L")
+COST_FIELDS = ("Custo para manusear o resíduo", "Custo para despachar o resíduo")
+COST_UNIT_FIELDS = {
+    COST_FIELDS[0]: "Unidade do custo de manuseio",
+    COST_FIELDS[1]: "Unidade do custo de despacho",
+}
 OPTIONS = {
     "Unidade": UNITS, "Sazonalidade": SEASONS, "Frequência": FREQUENCIES,
-    "Tratamento": TREATMENTS, "Destinação principal": DESTINATIONS,
-    "Unidade do custo de geração": COST_UNITS, "Unidade do custo de gestão": COST_UNITS,
+    TREATMENT: TREATMENTS, DESTINATION: DESTINATIONS, STORAGE: STORAGE_FORMS,
+    INTEREST: ("Sim", "Não"), **dict.fromkeys(COST_UNIT_FIELDS.values(), COST_UNITS),
 }
-REQUIRED_TEXT = ("Resíduo", "Município", "Unidade geradora")
-OPTIONAL_TEXT = ("Endereço", "Processo gerador", "Detalhes da destinação")
-COST_FIELDS = ("Custo de geração", "Custo de gestão")
+REQUIRED_TEXT = (RESIDUE, MUNICIPALITY, "Unidade geradora")
 COLUMNS = (
-    "Resíduo", "Unidade geradora", "Município", "Endereço", *COORDINATES, "Processo gerador",
-    "Ano", "Quantidade anual", "Unidade", "Sazonalidade", *MONTHS, "Frequência",
-    "Tratamento", "Destinação principal", "Detalhes da destinação",
-    "Custo de geração", "Unidade do custo de geração", "Custo de gestão", "Unidade do custo de gestão",
+    RESIDUE, "Unidade geradora", MUNICIPALITY, "Endereço", *COORDINATES, "Processo gerador",
+    "Ano", "Quantidade anual", "Unidade", "Sazonalidade", *MONTHS, MONTHLY_SOURCE, MONTHLY_PROFILE,
+    "Frequência", TREATMENT, DESTINATION, "Detalhes da destinação", STORAGE, STORAGE_TIME,
+    COST_FIELDS[0], COST_UNIT_FIELDS[COST_FIELDS[0]], COST_FIELDS[1], COST_UNIT_FIELDS[COST_FIELDS[1]],
+    INTEREST,
 )
-COMPANY_FIELDS = ("Razão social", "CNPJ", "Setor", "Responsável", "E-mail")
+COMPANY_FIELDS = ("Razão social", TRADE_NAME, "CNPJ", SECTOR, "Responsável", "E-mail")
+WORKBOOK_FIELDS = tuple(field for field in COLUMNS if field != MONTHLY_SOURCE)
+LEGACY_FIELDS = {
+    "Resíduo": RESIDUE, "Município": MUNICIPALITY, "Tratamento": TREATMENT,
+    "Destinação principal": DESTINATION, "Custo de geração": COST_FIELDS[0],
+    "Custo de gestão": COST_FIELDS[1], "Unidade do custo de geração": COST_UNIT_FIELDS[COST_FIELDS[0]],
+    "Unidade do custo de gestão": COST_UNIT_FIELDS[COST_FIELDS[1]],
+}
+LEGACY_TREATMENTS = {
+    "Sem tratamento": TREATMENTS[2], "Tratamento externo": TREATMENTS[1],
+    "Tratamento interno": "Não sabe informar", "Interno e externo": "Não sabe informar",
+}
+
 
 
 EXPORT_FIELDS = ("Protocolo", "Recebido UTC", *COMPANY_FIELDS, *COLUMNS)
+LEGACY_COLUMN_NAMES = {current: old for old, current in LEGACY_FIELDS.items()}
+LEGACY_EXPORT_FIELDS = (
+    "Protocolo", "Recebido UTC", "Razão social", "CNPJ", "Setor", "Responsável", "E-mail",
+    *(LEGACY_COLUMN_NAMES.get(field, field) for field in COLUMNS
+      if field not in (MONTHLY_SOURCE, MONTHLY_PROFILE, STORAGE, STORAGE_TIME, INTEREST)),
+)
 SHEETS_ERRORS = (gspread.exceptions.GSpreadException, GoogleAuthError, RequestException, PermissionError, ValueError)
 LOG = logging.getLogger(__name__)
 
@@ -158,13 +503,14 @@ def append_submission(client, spreadsheet_id, receipt, values):
     sheet = client.open_by_key(spreadsheet_id).worksheet("Respostas")
     first_column = sheet.col_values(1)
     header = sheet.row_values(1)
-    if not header:
+    if header != list(EXPORT_FIELDS):
+        if header and (header != list(LEGACY_EXPORT_FIELDS) or sheet.get_all_values()[1:]):
+            raise ValueError("Cabeçalho da aba Respostas incompatível.")
+        # O protocolo sempre ocupa a primeira coluna dos registros do app.
         missing_columns = len(EXPORT_FIELDS) - sheet.col_count
         if missing_columns > 0:
             sheet.add_cols(missing_columns)
         sheet.update([list(EXPORT_FIELDS)], "A1", raw=True)
-    elif header != list(EXPORT_FIELDS):
-        raise ValueError("Cabeçalho da aba Respostas incompatível.")
 
     existing_count = first_column[1:].count(receipt)
     if existing_count == len(values):
@@ -203,11 +549,11 @@ def online_records():
         matrix = sheet.get_all_values(value_render_option="UNFORMATTED_VALUE")
         by_receipt = {}
         if matrix:
-            if matrix[0] != list(EXPORT_FIELDS):
+            if tuple(matrix[0]) not in (EXPORT_FIELDS, LEGACY_EXPORT_FIELDS):
                 raise ValueError("Cabeçalho da aba Respostas incompatível.")
             for values in matrix[1:]:
                 if values and values[0]:
-                    by_receipt.setdefault(values[0], []).append(dict(zip(EXPORT_FIELDS, values)))
+                    by_receipt.setdefault(values[0], []).append(dict(zip(matrix[0], values)))
         sources.append(by_receipt)
     records = {}
     for source in sources:
@@ -233,6 +579,31 @@ def numeric(value):
     return number
 
 
+def normalized_name(value):
+    decomposed = unicodedata.normalize("NFKD", text_value(value))
+    return "".join(letter for letter in decomposed if not unicodedata.combining(letter)).casefold()
+
+
+MUNICIPALITY_LOOKUP = {normalized_name(name): name for name in MUNICIPALITIES}
+
+
+def parse_monthly_profile(profile):
+    levels = {}
+    for entry in profile.split("|"):
+        month, separator, level = entry.partition("=")
+        month, level = month.strip(), level.strip()
+        if not separator or month not in MONTHS or month in levels or level not in LEVEL_WEIGHTS:
+            raise ValueError
+        levels[month] = level
+    return levels
+
+
+def distribute_annual(row, weights):
+    total_weight = sum(weights.values())
+    for month in MONTHS:
+        row[month] = row["Quantidade anual"] * (weights.get(month, 0) / total_weight)
+
+
 def validate(company, rows):
     errors, warnings, cleaned = [], [], []
     for field in COMPANY_FIELDS:
@@ -251,8 +622,16 @@ def validate(company, rows):
         for field in REQUIRED_TEXT:
             if not row[field]:
                 errors.append(f"{label} — preencha {field.lower()}.")
+        municipality = MUNICIPALITY_LOOKUP.get(normalized_name(row[MUNICIPALITY]))
+        if municipality:
+            row[MUNICIPALITY] = municipality
+        elif row[MUNICIPALITY]:
+            errors.append(f"{label} — selecione um município de Santa Catarina.")
+
         for field, choices in OPTIONS.items():
-            optional = field.startswith("Unidade do custo")
+            optional = field in COST_UNIT_FIELDS.values() or (
+                raw.get("_legacy") and field == INTEREST
+            )
             if optional and not row[field]:
                 continue
             lookup = {choice.casefold(): choice for choice in choices}
@@ -262,7 +641,7 @@ def validate(company, rows):
             else:
                 row[field] = value
 
-        for field in ("Ano", "Quantidade anual", *MONTHS, *COST_FIELDS):
+        for field in ("Ano", "Quantidade anual", *MONTHS, *COST_FIELDS, STORAGE_TIME):
             try:
                 row[field] = numeric(raw.get(field))
             except ValueError:
@@ -293,20 +672,40 @@ def validate(company, rows):
         if annual is None:
             errors.append(f"{label} — informe a quantidade anual.")
         values = [row[month] for month in MONTHS if row[month] is not None]
-        if row["Sazonalidade"] == SEASONS[1]:
-            if len(values) < len(MONTHS):
-                warnings.append(f"{label} — série mensal incompleta ({len(values)}/12 meses).")
-            if annual is not None and values:
-                monthly_total = sum(values)
-                above_total = monthly_total > annual and not math.isclose(monthly_total, annual, abs_tol=0.01)
-                full_mismatch = len(values) == len(MONTHS) and not math.isclose(monthly_total, annual, abs_tol=0.01)
-                if above_total or full_mismatch:
-                    warnings.append(f"{label} — soma mensal {monthly_total:g}, total anual {annual:g}. Confira a unidade e os valores.")
-        elif values:
-            errors.append(f"{label} — selecione geração variável para informar valores mensais.")
+        profile = row[MONTHLY_PROFILE]
+        row[MONTHLY_SOURCE] = ""
+        if row["Sazonalidade"] == SEASONS[0] and annual is not None:
+            if profile or values:
+                errors.append(f"{label} — deixe os meses e o perfil em branco quando a geração for regular.")
+            distribute_annual(row, dict.fromkeys(MONTHS, 1))
+            row[MONTHLY_SOURCE] = "Estimado por distribuição regular"
+        elif row["Sazonalidade"] == SEASONS[1]:
+            if raw.get("_monthly_method") == MONTHLY_METHODS[0] and not profile:
+                errors.append(f"{label} — selecione pelo menos um mês de geração.")
+            elif profile:
+                if values:
+                    errors.append(f"{label} — escolha o perfil ou as quantidades mensais.")
+                try:
+                    levels = parse_monthly_profile(profile)
+                except ValueError:
+                    errors.append(f"{label} — perfil mensal inválido. Use o modelo Excel ou selecione os meses no formulário.")
+                else:
+                    row[MONTHLY_PROFILE] = " | ".join(f"{month}={levels[month]}" for month in MONTHS if month in levels)
+                    if annual is not None:
+                        distribute_annual(row, {month: LEVEL_WEIGHTS[level] for month, level in levels.items()})
+                    row[MONTHLY_SOURCE] = "Estimado por sazonalidade"
+            else:
+                row[MONTHLY_SOURCE] = "Quantidades informadas pela empresa" if values else ""
+                if len(values) < len(MONTHS):
+                    warnings.append(f"{label} — série mensal incompleta ({len(values)}/12 meses).")
+                if annual is not None and values:
+                    monthly_total = sum(values)
+                    if (len(values) == len(MONTHS) or monthly_total > annual) and not math.isclose(monthly_total, annual, abs_tol=0.01):
+                        warnings.append(f"{label} — soma mensal {monthly_total:g}, total anual {annual:g}. Confira a unidade e os valores.")
+        elif values or profile:
+            errors.append(f"{label} — selecione geração variável para informar valores ou níveis mensais.")
 
-        for field in COST_FIELDS:
-            unit_key = f"Unidade do {field.lower()}"
+        for field, unit_key in COST_UNIT_FIELDS.items():
             if (row[field] is not None) != bool(row[unit_key]):
                 errors.append(f"{label} — informe o valor e a unidade de {field.lower()} juntos.")
         cleaned.append(row)
@@ -316,10 +715,13 @@ def validate(company, rows):
 def workbook_bytes():
     output = BytesIO()
     with pd.ExcelWriter(output, engine="openpyxl") as writer:
-        pd.DataFrame(columns=COLUMNS).to_excel(writer, sheet_name="Resíduos", index=False)
+        pd.DataFrame(columns=WORKBOOK_FIELDS).to_excel(writer, sheet_name="Resíduos", index=False)
         notes = [{"Campo": field, "Opções": " | ".join(values)} for field, values in OPTIONS.items()]
         notes.append({"Campo": "Latitude e Longitude", "Opções": "Opcionais. Se disponíveis, preencha ambas em graus decimais (WGS 84). Use sinal negativo para sul e oeste."})
-        notes.append({"Campo": "Meses", "Opções": "Use a unidade do total anual. Zero = sem geração. Vazio = desconhecido."})
+        notes.append({"Campo": "Meses", "Opções": "Preencha quantidades mensais apenas quando a geração for variável. Use a unidade do total anual. Zero = sem geração. Vazio = desconhecido."})
+        notes.append({"Campo": MONTHLY_PROFILE, "Opções": "Use apenas para geração variável sem quantidades mensais. Exemplo: Jan=Típico | Fev=Maior que o típico. Meses não listados ficam com zero."})
+        notes.append({"Campo": "Níveis do perfil", "Opções": " | ".join(LEVEL_WEIGHTS)})
+        notes.append({"Campo": STORAGE_TIME, "Opções": "Tempo usual em dias. Use 0 para despacho imediato ou deixe em branco se desconhecido."})
         notes.append({"Campo": "Preenchimento", "Opções": "Uma linha por resíduo, unidade geradora e ano. Informe os dados da empresa no aplicativo."})
         notes.append({"Campo": "Destinação", "Opções": "Informe a principal e descreva as demais no campo de detalhes, quando houver."})
         pd.DataFrame(notes).to_excel(writer, sheet_name="Instruções", index=False)
@@ -337,13 +739,31 @@ def read_workbook(file):
     data = pd.read_excel(file, sheet_name="Resíduos", dtype=object, keep_default_na=False, nrows=1001)
     if len(data) > 1000:
         raise ValueError("O protótipo aceita até 1.000 linhas por planilha.")
-    missing = set(COLUMNS) - set(data.columns) - set(COORDINATES)
+    legacy = {field for field in LEGACY_FIELDS if field in data.columns}
+    if legacy:
+        mapping = {field: LEGACY_FIELDS[field] for field in legacy if LEGACY_FIELDS[field] not in data.columns}
+        data = data.rename(columns=mapping)
+        if "Tratamento" in mapping:
+            data[TREATMENT] = data[TREATMENT].map(lambda value: LEGACY_TREATMENTS.get(value, value))
+        # As definições antigas de custo são diferentes das novas. Solicita-se revisão.
+        for former in ("Custo de geração", "Custo de gestão"):
+            if former in mapping and data[mapping[former]].map(text_value).any():
+                raise ValueError("Use o modelo atualizado para revisar os custos do arquivo antigo.")
+    optional = {*COORDINATES, MONTHLY_PROFILE, STORAGE_TIME}
+    if legacy:
+        optional.update((STORAGE, INTEREST))
+    missing = set(WORKBOOK_FIELDS) - set(data.columns) - optional
     if missing:
         raise ValueError("Colunas ausentes: " + ", ".join(sorted(missing)))
-    return [
-        row for row in data.reindex(columns=COLUMNS, fill_value="").to_dict("records")
-        if any(text_value(value) for value in row.values())
-    ]
+    records = []
+    for row in data.reindex(columns=WORKBOOK_FIELDS, fill_value="").to_dict("records"):
+        if not any(text_value(value) for value in row.values()):
+            continue
+        if legacy:
+            row["_legacy"] = True
+            row[STORAGE] = row[STORAGE] or "Não sabe informar"
+        records.append(row)
+    return records
 
 
 def save_submission(receipt, company, rows):
@@ -376,8 +796,10 @@ def export_csv(output):
     records = online_records() if sheets_enabled() else list(local_records())
     if not records:
         raise SystemExit("Ainda não há envios gravados.")
+    present_fields = {key for record in records for key in record}
+    legacy_fields = tuple(field for field in LEGACY_EXPORT_FIELDS if field in present_fields and field not in EXPORT_FIELDS)
     with open(output, "w", encoding="utf-8-sig", newline="") as file:
-        writer = csv.DictWriter(file, fieldnames=EXPORT_FIELDS, delimiter=";")
+        writer = csv.DictWriter(file, fieldnames=(*EXPORT_FIELDS, *legacy_fields), delimiter=";", extrasaction="ignore")
         writer.writeheader()
         for record in records:
             # Impede que texto digitado seja interpretado como fórmula no Excel.
@@ -389,14 +811,18 @@ def export_csv(output):
 
 def manual_row(item_id, number, previous_rows):
     saved_addresses = st.session_state.setdefault("saved_addresses", {})
-    location_fields = ("Município", "Endereço", *COORDINATES)
+    location_fields = (MUNICIPALITY, "Endereço", *COORDINATES)
     with st.expander(f"Resíduo {number}", expanded=True):
         row = {}
-        for field in ("Resíduo", "Unidade geradora", "Processo gerador"):
+        for field in (RESIDUE, "Unidade geradora"):
             row[field] = st.text_input(field, key=f"{item_id}-{field}")
+        row["Processo gerador"] = st.text_input(
+            "Processo gerador", key=f"{item_id}-processo",
+            help="Exemplos: corte e serragem de madeira, lavagem de matéria-prima, tratamento de efluentes ou moagem de grãos.",
+        )
 
         reusable = {
-            f"Mesmo endereço do resíduo {index} — {previous['Unidade geradora'] or previous['Município']}": previous
+            f"Mesmo endereço do resíduo {index} — {previous['Unidade geradora'] or previous[MUNICIPALITY]}": previous
             for index, previous in enumerate(previous_rows, start=1)
             if previous.get("Endereço") or previous.get("Latitude") is not None
         }
@@ -412,13 +838,20 @@ def manual_row(item_id, number, previous_rows):
             point = ADDRESS_PICKER(initial=previous_point, key=f"{item_id}-mapa")
             municipality_key = f"{item_id}-Município"
             if isinstance(point, dict):
-                suggested_city = point.get("municipality")
-                if suggested_city and suggested_city != previous_point.get("municipality"):
+                suggestion = point.get("municipality")
+                suggested_city = MUNICIPALITY_LOOKUP.get(normalized_name(suggestion))
+                if suggested_city and suggestion != previous_point.get("municipality"):
                     st.session_state[municipality_key] = suggested_city
                 saved_addresses[item_id] = point
             point = saved_addresses.get(item_id, {})
-            st.session_state.setdefault(municipality_key, point.get("municipality") or "")
-            row["Município"] = st.text_input("Município", key=municipality_key)
+            if municipality_key not in st.session_state and point.get("municipality"):
+                suggestion = MUNICIPALITY_LOOKUP.get(normalized_name(point["municipality"]))
+                if suggestion:
+                    st.session_state[municipality_key] = suggestion
+            row[MUNICIPALITY] = st.selectbox(
+                MUNICIPALITY, MUNICIPALITIES, index=None, key=municipality_key,
+                placeholder="Digite para buscar, por exemplo: cric",
+            )
             row.update({"Endereço": point.get("address", ""), "Latitude": point.get("latitude"),
                         "Longitude": point.get("longitude")})
         year, quantity, unit = st.columns(3)
@@ -426,26 +859,106 @@ def manual_row(item_id, number, previous_rows):
         row["Quantidade anual"] = quantity.number_input("Quantidade anual", min_value=0.0, value=None, key=f"{item_id}-total")
         row["Unidade"] = unit.selectbox("Unidade", UNITS, index=None, key=f"{item_id}-unidade")
         row["Frequência"] = st.selectbox("Frequência de geração", FREQUENCIES, index=None, key=f"{item_id}-freq")
-        row["Sazonalidade"] = st.radio("Sazonalidade", SEASONS, index=None, key=f"{item_id}-saz")
-        if row["Sazonalidade"] == SEASONS[1]:
-            st.caption("Use a unidade do total anual. Digite 0 se não houve geração. Deixe vazio se o valor é desconhecido.")
-            for month, column in zip(MONTHS, st.columns(3) * 4):
-                row[month] = column.number_input(month, min_value=0.0, value=None, key=f"{item_id}-{month}")
+        row["Sazonalidade"] = st.radio(
+            "Sazonalidade (como é a geração desse resíduo durante o ano?)",
+            SEASONS, index=None, key=f"{item_id}-saz",
+        )
+        if row["Sazonalidade"] == SEASONS[0]:
+            st.caption("O total anual será dividido igualmente pelos 12 meses.")
+        elif row["Sazonalidade"] == SEASONS[1]:
+            method = st.radio("Como prefere informar a variação?", MONTHLY_METHODS, key=f"{item_id}-metodo")
+            row["_monthly_method"] = method
+            if method == MONTHLY_METHODS[0]:
+                months = st.multiselect("Meses em que o resíduo é gerado", MONTHS, key=f"{item_id}-meses")
+                if months:
+                    st.caption("Típico é um mês normal de geração, usado como referência para comparar os demais. Meses não selecionados recebem zero.")
+                profile = []
+                for month in MONTHS:
+                    if month not in months:
+                        continue
+                    level = st.selectbox(
+                        f"{month} — nível de geração", list(LEVEL_WEIGHTS),
+                        index=2, key=f"{item_id}-{month}-nivel",
+                    )
+                    profile.append(f"{month}={level}")
+                row[MONTHLY_PROFILE] = " | ".join(profile)
+            else:
+                st.caption("Use a unidade do total anual. Digite 0 se não houve geração. Deixe vazio se o valor é desconhecido.")
+                for month, column in zip(MONTHS, st.columns(3) * 4):
+                    row[month] = column.number_input(month, min_value=0.0, value=None, key=f"{item_id}-{month}")
         treatment, destination = st.columns(2)
-        row["Tratamento"] = treatment.selectbox("Tratamento", TREATMENTS, index=None, key=f"{item_id}-tratamento")
-        row["Destinação principal"] = destination.selectbox("Destinação principal", DESTINATIONS, index=None, key=f"{item_id}-destino")
+        row[TREATMENT] = treatment.selectbox(TREATMENT, TREATMENTS, index=None, key=f"{item_id}-tratamento")
+        row[DESTINATION] = destination.selectbox(DESTINATION, DESTINATIONS, index=None, key=f"{item_id}-destino")
         row["Detalhes da destinação"] = st.text_input("Outras destinações ou detalhes", key=f"{item_id}-detalhes")
-        st.caption("Custos opcionais. Geração se refere ao processo que gera o resíduo. Gestão inclui coleta, armazenamento, transporte, tratamento ou destinação.")
-        for field in COST_FIELDS:
+        storage, duration = st.columns(2)
+        row[STORAGE] = storage.selectbox(STORAGE, STORAGE_FORMS, index=None, key=f"{item_id}-armazenamento")
+        row[STORAGE_TIME] = duration.number_input(
+            STORAGE_TIME, min_value=0.0, value=None, key=f"{item_id}-tempo",
+            help="Informe o tempo usual em dias. Use 0 para despacho imediato ou deixe em branco se não souber.",
+        )
+        st.caption("Custos opcionais. Manuseio inclui movimentação e acondicionamento internos. Despacho inclui as despesas de saída, como transporte pago pela empresa.")
+        for field, unit_key in COST_UNIT_FIELDS.items():
             amount, basis = st.columns(2)
-            unit_key = f"Unidade do {field.lower()}"
             row[field] = amount.number_input(field, min_value=0.0, value=None, key=f"{item_id}-{field}")
             row[unit_key] = basis.selectbox(unit_key, COST_UNITS, index=None, key=f"{item_id}-{unit_key}")
+        row[INTEREST] = st.radio(INTEREST, ("Sim", "Não"), index=None, horizontal=True, key=f"{item_id}-interesse")
         if len(st.session_state.residue_ids) > 1 and st.button("Remover este resíduo", key=f"remove-{item_id}"):
             st.session_state.residue_ids.remove(item_id)
             saved_addresses.pop(item_id, None)
             st.rerun()
         return row
+
+
+def submission_attachment(receipt, company, rows):
+    workbook = Workbook()
+    sheet = workbook.active
+    sheet.title = "Resíduos"
+    fields = ("Protocolo", *COMPANY_FIELDS, *COLUMNS)
+    sheet.append(fields)
+    for row in rows:
+        record = {"Protocolo": receipt, **company, **row}
+        sheet.append([record.get(field) for field in fields])
+        for cell in sheet[sheet.max_row]:
+            if isinstance(cell.value, str):
+                cell.data_type = "s"
+    sheet.freeze_panes = "A2"
+    sheet.auto_filter.ref = sheet.dimensions
+    output = BytesIO()
+    workbook.save(output)
+    return output.getvalue()
+
+
+def notify_submission(receipt, company, rows):
+    try:
+        config = st.secrets.get("email", {})
+        if not config.get("enabled", False):
+            return
+        api_key, sender, recipient = (config[field].strip() for field in ("api_key", "sender", "recipient"))
+        if not all((api_key, sender, recipient)):
+            raise ValueError
+        name = " ".join(company[TRADE_NAME].split())
+        attachment = submission_attachment(receipt, company, rows)
+        response = requests.post(
+            "https://api.resend.com/emails",
+            headers={"Authorization": f"Bearer {api_key}", "Idempotency-Key": f"atlas/{receipt}"},
+            json={
+                "from": sender,
+                "to": [recipient],
+                "subject": f"Atlas SC — {name} respondeu ao formulário",
+                "text": f"{name} confirmou o envio do formulário do Atlas.\nProtocolo: {receipt}\nResíduos informados: {len(rows)}",
+                "attachments": [{
+                    "filename": f"atlas-{receipt}.xlsx",
+                    "content": base64.b64encode(attachment).decode("ascii"),
+                }],
+            },
+            timeout=(4, 12),
+        )
+        if not response.ok:
+            LOG.warning("E-mail do Atlas: HTTP %s para o protocolo %s", response.status_code, receipt)
+    except FileNotFoundError:
+        return
+    except Exception as error:
+        LOG.warning("E-mail do Atlas: falha %s para o protocolo %s", type(error).__name__, receipt)
 
 
 def show_test_export():
@@ -497,7 +1010,8 @@ def main():
         st.session_state.submission_seed = uuid4().hex
 
     st.header("Dados da empresa")
-    company = {field: st.text_input(field).strip() for field in COMPANY_FIELDS}
+    company_labels = {TRADE_NAME: "Nome fantasia ou nome pelo qual a empresa é conhecida"}
+    company = {field: st.text_input(company_labels.get(field, field)).strip() for field in COMPANY_FIELDS}
     company["CNPJ"] = re.sub(r"[. /-]", "", company["CNPJ"]).upper()
 
     st.header("Dados dos resíduos")
@@ -547,6 +1061,7 @@ def main():
     complete = saved in (("local",), ("recovery", "primary"))
     label = "Repetir gravação da cópia pendente" if saved else "Confirmar envio"
     if not complete and st.button(label):
+        had_saved_copy = bool(saved)
         try:
             if sheets_enabled():
                 confirmed = save_to_sheets(digest, company, cleaned)
@@ -559,6 +1074,8 @@ def main():
         except sqlite3.Error:
             LOG.warning("SQLite: falha na gravação do envio.")
         outcomes[digest] = saved
+        if saved and not had_saved_copy:
+            notify_submission(digest, company, cleaned)
         if not saved:
             st.error("Não foi possível confirmar a gravação. Mantenha esta página aberta e tente novamente.")
 
